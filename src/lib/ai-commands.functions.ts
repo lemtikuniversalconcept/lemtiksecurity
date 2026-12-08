@@ -103,6 +103,9 @@ const approvalInput = z.object({
   org_id: z.string().uuid().optional(),
 });
 
+/** How long the incident page waits for AI recommendations before using the local plan. */
+const RECOMMEND_TIMEOUT_MS = 15_000;
+
 function relationshipApiConfig() {
   const baseUrl = process.env.RELATIONSHIP_API_URL?.trim().replace(/\/+$/, "");
   const apiKey = process.env.RELATIONSHIP_API_KEY?.trim();
@@ -177,7 +180,7 @@ function parseIntent(text: string, scope: CommandScope = "incidents"): ParsedCom
   };
 }
 
-async function sendRelationshipApi<T>(path: string, body: Record<string, unknown>): Promise<T | null> {
+async function sendRelationshipApi<T>(path: string, body: Record<string, unknown>, timeoutMs?: number): Promise<T | null> {
   const config = relationshipApiConfig();
   if (!config) return null;
   const response = await fetch(`${config.baseUrl}${path}`, {
@@ -188,6 +191,7 @@ async function sendRelationshipApi<T>(path: string, body: Record<string, unknown
       "X-Client-Name": "c4isod-dashboard",
     },
     body: JSON.stringify(body),
+    signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
   });
   if (!response.ok) {
     const message = await response.text().catch(() => "");
@@ -328,8 +332,9 @@ export const submitAiRecommendation = createServerFn({ method: "POST" })
           description: incident.description || "",
           location: {
             name: incident.location || "Default Location",
-            lat: incident.coord_x ? Number(incident.coord_x) : 6.4281,
-            lng: incident.coord_y ? Number(incident.coord_y) : 3.4219,
+            // coord_y is latitude and coord_x is longitude, as everywhere else.
+            lat: incident.coord_y != null ? Number(incident.coord_y) : 6.4281,
+            lng: incident.coord_x != null ? Number(incident.coord_x) : 3.4219,
             address: incident.location || "",
           },
           reported_at: incident.reported_at || new Date().toISOString(),
@@ -374,7 +379,11 @@ export const submitAiRecommendation = createServerFn({ method: "POST" })
       }
     };
 
-    const result = await sendRelationshipApi<any>("/api/v1/ai/recommend-response", payload);
+    // Don't leave the operator watching a spinner: after 15 seconds, fall back to the local plan.
+    const result = await sendRelationshipApi<any>("/api/v1/ai/recommend-response", payload, RECOMMEND_TIMEOUT_MS).catch((err) => {
+      console.warn("[ai.recommend] AI service slow or unavailable, using the local plan:", (err as Error).message);
+      return null;
+    });
     
     if (result && result.status === "success" && result.data) {
       const nested = result.data;

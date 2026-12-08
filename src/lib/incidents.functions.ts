@@ -52,6 +52,9 @@ function relationshipApiConfig() {
   return { baseUrl, apiKey };
 }
 
+/** How long creating an incident waits for the AI analysis before returning. */
+const ORCHESTRATION_WAIT_MS = 4_000;
+
 async function orchestrateIncident(row: Record<string, any>, orgId: string, userId: string) {
   const config = relationshipApiConfig();
   if (!config) return null;
@@ -138,7 +141,19 @@ export const createIncident = createServerFn({ method: "POST" })
       .insert({ ...data, reported_by: context.userId, organisation_id: orgId } as any)
       .select().single();
     if (error) throwSafeError("incidents.create", error, "Unable to create incident.");
-    const orchestration = await orchestrateIncident(row as Record<string, any>, orgId, context.userId);
+    // The AI analysis can take a long time. The incident is already saved, so wait only
+    // briefly: the analysis service writes its results to the incident when it finishes,
+    // and the incident page shows "AI analysis is running" until then.
+    const orchestrating = orchestrateIncident(row as Record<string, any>, orgId, context.userId).catch((err) => {
+      console.warn("[incidents.create] AI analysis request failed:", (err as Error).message);
+      return null;
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const orchestration = await Promise.race([
+      orchestrating,
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ORCHESTRATION_WAIT_MS); }),
+    ]);
+    clearTimeout(timer);
     const asyncState = orchestration as Record<string, any> | null;
     return {
       ...row,
